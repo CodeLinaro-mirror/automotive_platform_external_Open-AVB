@@ -38,6 +38,7 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
 #include <inttypes.h>
 #include <fcntl.h>
 #include <math.h>
+#include <ctype.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,24 +62,65 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
 #include <syslog.h>
 #endif
 
+#ifdef USE_DLT
+#include <dlt/dlt.h>
+#include <unistd.h>
+#endif
+
+#ifdef USE_CLOG
+#include "clog.h"
+#include "clog_ids.h"
+#endif
+
 #define CLOCKFD 3
 #define FD_TO_CLOCKID(fd)   ((~(clockid_t) (fd) << 3) | CLOCKFD)
 #define MAX_RETRY 10000
 #define LOOP_CNT 1
 
-#ifndef LOG_ERROR
-#define LOG_ERROR    1
-#endif
-#ifndef LOG_WARNING
-#define LOG_WARNING     2
-#endif
-#ifndef LOG_INFO
-#define LOG_INFO     3
-#endif
-#ifndef LOG_DEBUG
-#define LOG_DEBUG    4
-#endif
-#define GPTP_LOG_LEVEL LOG_INFO
+#ifdef USE_DLT
+
+typedef enum {
+    GPTP_LOG_LVL_CRITICAL = DLT_LOG_FATAL,
+    GPTP_LOG_LVL_ERROR = DLT_LOG_ERROR,
+    GPTP_LOG_LVL_EXCEPTION = DLT_LOG_ERROR,
+    GPTP_LOG_LVL_WARNING = DLT_LOG_WARN,
+    GPTP_LOG_LVL_INFO = DLT_LOG_INFO,
+    GPTP_LOG_LVL_STATUS = DLT_LOG_INFO,
+    GPTP_LOG_LVL_DEBUG = DLT_LOG_DEBUG,
+    GPTP_LOG_LVL_VERBOSE = DLT_LOG_VERBOSE,
+} GPTP_LOG_LEVEL;
+
+#elif defined(USE_CLOG)
+
+typedef enum {
+    GPTP_LOG_LVL_CRITICAL = CLOG_LEVEL_FATAL,
+    GPTP_LOG_LVL_ERROR = CLOG_LEVEL_ERROR,
+    GPTP_LOG_LVL_EXCEPTION = CLOG_LEVEL_ERROR,
+    GPTP_LOG_LVL_WARNING = CLOG_LEVEL_WARN,
+    GPTP_LOG_LVL_INFO = CLOG_LEVEL_INFO,
+    GPTP_LOG_LVL_STATUS = CLOG_LEVEL_INFO,
+    GPTP_LOG_LVL_DEBUG = CLOG_LEVEL_DEBUG,
+    GPTP_LOG_LVL_VERBOSE = CLOG_LEVEL_VERBOSE,
+} GPTP_LOG_LEVEL;
+
+#else
+
+typedef enum {
+    GPTP_LOG_LVL_CRITICAL,
+    GPTP_LOG_LVL_ERROR,
+    GPTP_LOG_LVL_EXCEPTION,
+    GPTP_LOG_LVL_WARNING,
+    GPTP_LOG_LVL_INFO,
+    GPTP_LOG_LVL_STATUS,
+    GPTP_LOG_LVL_DEBUG,
+    GPTP_LOG_LVL_VERBOSE,
+} GPTP_LOG_LEVEL;
+
+#endif /* USE_DLT / USE_CLOG */
+
+
+#define LIB_GPTP_LOG_LEVEL GPTP_LOG_LVL_INFO
+
 #ifdef ANDROID
 
 #define LOGE(fmt, ...) __android_log_print (ANDROID_LOG_ERROR,"libgptp", fmt, __VA_ARGS__); printf(fmt,##__VA_ARGS__)
@@ -94,24 +136,106 @@ enum _LOGGER_SEVERITY {
 };
 
 #endif
+
+
+#ifdef USE_DLT
+DLT_DECLARE_CONTEXT(dlt_con_gptp);
+#endif
+
+/* =========================================================================
+ * CLOG (Common Log) support
+ * =========================================================================
+ * When USE_CLOG is defined, logging is routed through CLOG_LOG() using
+ * CLOG_APP_LPTP application ID and CLOG_ACTX_LPTP_GPTP context.
+ * Registration is done explicitly in libgptplogRegister().
+ * ========================================================================= */
+#ifdef USE_CLOG
+static clog_context_t clog_con_libgptp = NULL;
+static bool libgptp_clog_app_registered = false;
+static bool libgptp_clog_context_registered = false;
+#endif /* USE_CLOG */
+
+void libgptplogRegister(void)
+{
+#ifdef USE_DLT
+    DLT_REGISTER_APP("LPTP", "libgptp test application");
+    DLT_REGISTER_CONTEXT(dlt_con_gptp, "GPTP", "libgptp test application");
+#elif defined(USE_CLOG)
+    if (!libgptp_clog_app_registered && !libgptp_clog_context_registered) {
+        clog_return_t clog_ret;
+        clog_ret = CLOG_REGISTER_APP(CLOG_APP_LPTP, "LPTP", "libgptp test application");
+        if (clog_ret != CLOG_RETURN_OK) {
+            syslog(LOG_ERR, "libgptp_test: CLOG_REGISTER_APP failed %d, using syslog\n", clog_ret);
+        } else {
+            libgptp_clog_app_registered = true;
+            clog_con_libgptp = CLOG_REGISTER_CONTEXT(CLOG_ACTX_LPTP_GPTP, "GPTP",
+                    "libgptp test application",
+                    CLOG_DIAG_SSID_NOT_AVAILABLE, "GPTP", "GPTP");
+            if (clog_con_libgptp == NULL) {
+                syslog(LOG_ERR, "libgptp_test: CLOG_REGISTER_CONTEXT failed, using syslog\n");
+                (void)CLOG_UNREGISTER_APP();
+                libgptp_clog_app_registered = false;
+            } else {
+                libgptp_clog_context_registered = true;
+            }
+        }
+    }
+#endif
+}
+
+void libgptplogUnregister(void)
+{
+#ifdef USE_DLT
+    DLT_UNREGISTER_CONTEXT(dlt_con_gptp);
+    DLT_UNREGISTER_APP();
+#elif defined(USE_CLOG)
+    if (libgptp_clog_context_registered) {
+        (void)CLOG_UNREGISTER_CONTEXT(clog_con_libgptp);
+        clog_con_libgptp = NULL;
+        libgptp_clog_context_registered = false;
+    }
+    if (libgptp_clog_app_registered) {
+        (void)CLOG_UNREGISTER_APP();
+        libgptp_clog_app_registered = false;
+    }
+#endif
+}
+
+
 #ifndef ANDROID
 
-#define GPTP_LOG_ERROR(fmt, ...) system_log(LOG_ERROR, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__); printf(fmt,##__VA_ARGS__)
-#define GPTP_LOG_WARNING(fmt, ...) system_log(LOG_WARNING, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__); printf(fmt,##__VA_ARGS__)
-#define GPTP_LOG_INFO(fmt, ...) system_log(LOG_INFO, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__); printf(fmt,##__VA_ARGS__)
-#define GPTP_LOG_DEBUG(fmt, ...) system_log(LOG_DEBUG, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__); printf(fmt,##__VA_ARGS__)
-
-
-void system_log(int loglevel, const char *s, ...)
+void libgptpLog(GPTP_LOG_LEVEL level, const char *tag, const char *path,
+                int line,
+                const char *fmt, ...)
 {
-    va_list arg = {};
-
-    if (loglevel == LOG_ERROR || loglevel <= GPTP_LOG_LEVEL) {
-        va_start(arg, s);
-        vsyslog(loglevel, s, arg);
-        va_end(arg);
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+#ifdef USE_DLT
+    DLT_LOG(dlt_con_gptp, (DltLogLevelType)level, DLT_INT(gettid()),
+            DLT_STRING(path), DLT_INT(line), DLT_STRING(msg));
+#elif defined(USE_CLOG)
+    if (libgptp_clog_context_registered) {
+        (void)CLOG_LOG(clog_con_libgptp, (clog_level_t)level,
+                       "[%d:%s:%d] %s", gettid(), path, line, msg);
+    } else if (level == GPTP_LOG_LVL_ERROR || level <= LIB_GPTP_LOG_LEVEL) {
+        syslog(LOG_ERR, "[%d:%s:%d] %s\n", gettid(), path, line, msg);
     }
+#else
+
+    if (level == GPTP_LOG_LVL_ERROR || level <= LIB_GPTP_LOG_LEVEL) {
+        syslog(level, "[%d:%s:%d] %s\n", gettid(), path, line, msg);
+    }
+
+#endif
 }
+
+#define GPTP_LOG_ERROR(fmt, ...) libgptpLog(GPTP_LOG_LVL_ERROR, "ERROR    ", __func__, __LINE__, fmt, ## __VA_ARGS__); printf(fmt,##__VA_ARGS__)
+#define GPTP_LOG_WARNING(fmt, ...) libgptpLog(GPTP_LOG_LVL_WARNING, "WARNING  ", __func__, __LINE__, fmt, ## __VA_ARGS__); printf(fmt,##__VA_ARGS__)
+#define GPTP_LOG_INFO(fmt, ...) libgptpLog(GPTP_LOG_LVL_INFO, "INFO     ", __func__, __LINE__, fmt, ## __VA_ARGS__); printf(fmt,##__VA_ARGS__)
+#define GPTP_LOG_DEBUG(fmt, ...) libgptpLog(GPTP_LOG_LVL_DEBUG, "DEBUG    ", __FILE__, __LINE__, fmt, ## __VA_ARGS__); printf(fmt,##__VA_ARGS__)
 
 
 #else
@@ -424,7 +548,81 @@ static void getVirtDevice(char* device_path)
     snprintf(device_path, PTP_DEVICE_PATH_LEN, "%s", PTP_DEFAULT_DEVICE);
     closedir(dp);
 }
+
 #endif
+
+#define TSC_DEVICE_PATH_LEN 256
+#define TSC_DEFAULT_DEVICE "/dev/ptp0"
+
+/* Trim in-place trailing and leading whitespace/newlines */
+static void trim(char *s) {
+    char *end, *start = s;
+    while (*start && isspace((unsigned char)*start)) start++;
+    if (start != s) memmove(s, start, strlen(start) + 1);
+    end = s + strlen(s);
+    while (end > s && isspace((unsigned char)*(end - 1))) end--;
+    *end = '\0';
+}
+
+/* Safe file read: read first line (or whole small file) into buf */
+static int read_file_line(const char *path, char *buf, size_t buflen) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    if (!fgets(buf, (int)buflen, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int getTscDevice(char* device_path)
+{
+    const char *path = "/sys/class/ptp/";
+    const char *prefix = "QCOM TSC";
+    int prefix_len = strlen(prefix);
+    struct dirent *entry;
+    char namebuf[128];
+
+    if (device_path == NULL) {
+        GPTP_LOG_ERROR("device path is NULL\n");
+        return -1;
+    }
+    DIR *dp = opendir(path);
+    if (dp == NULL) {
+        GPTP_LOG_ERROR("Failed to open /sys/devices/virtual/ptp/ so use default device\n");
+        snprintf(device_path, TSC_DEVICE_PATH_LEN, "%s", TSC_DEFAULT_DEVICE);
+        return -1;
+    }
+
+    while ((entry = readdir(dp))) {
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+            if (strncmp(entry->d_name, "ptp", 3) != 0) continue; // if not ptp device, skip it
+            char clk_path[TSC_DEVICE_PATH_LEN]  = {0};
+            int n = snprintf(clk_path, strlen(path)+strlen(entry->d_name)+strlen("///clock_name")+1, "%s%s/clock_name", path, entry->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(clk_path)) {
+                // Path too long or snprintf error; skip safely
+                continue;
+            }
+            if (read_file_line(clk_path, namebuf, sizeof(namebuf)) == 0) {
+                trim(namebuf);
+                GPTP_LOG_INFO("clock name in %s and clk path %s, with prefix %s \n", namebuf, clk_path,prefix);
+                if (strncmp(namebuf, prefix,prefix_len) == 0) {
+                    // If reading clock_name fails, just skip that entry
+                    snprintf(device_path, TSC_DEVICE_PATH_LEN, "%s%s", "/dev/", entry->d_name);
+                    GPTP_LOG_INFO("opening clock device: %s\n", device_path);
+                    closedir(dp);
+                    return 0;
+                }
+            }
+        }
+    }
+
+    GPTP_LOG_ERROR("No device found in %s, using default device\n", path);
+    snprintf(device_path, TSC_DEVICE_PATH_LEN, "%s", TSC_DEFAULT_DEVICE);
+    closedir(dp);
+    return -1;
+}
 
 void get_gptp_time(int p_loop_cnt)
 {
@@ -486,6 +684,55 @@ void get_gptp_time(int p_loop_cnt)
 #endif
     return;
 }
+
+void get_gptp_tsc_time(int p_loop_cnt)
+{
+    gptpStatsType_t gptp_stat = {0};
+    getgPTPStatus(&gptp_stat);
+    if (!gptp_stat.tsc_active) {
+        GPTP_LOG_INFO("TSC not enabled in gptp daemon config, skipping TSC time test\n");
+        return;
+    }
+
+    struct timespec ts;
+    static clockid_t gTscClockid = -1;
+    uint64_t curr_gptp_time;
+
+    char ptp_device[TSC_DEVICE_PATH_LEN] = {0};
+    int ret = getTscDevice(ptp_device);
+    if (ret == -1) {
+        GPTP_LOG_ERROR("Failed to get TSC device path\n");
+        return;
+    }
+    int gptp_phc_fd = open(ptp_device, O_RDWR );
+
+    if ( gptp_phc_fd == -1 ||
+            (gTscClockid = FD_TO_CLOCKID(gptp_phc_fd)) == -1 ) {
+        GPTP_LOG_ERROR("Failed to open TSC clock device error 0x%x(%s)\n", errno,
+                       strerror(errno));
+        return;
+    }
+    for (int i = 0; i < p_loop_cnt; i++) {
+        if (clock_gettime(gTscClockid, &ts)) {
+            GPTP_LOG_ERROR("clock_gettime failed 0x%x (%s)\n", errno, strerror(errno));
+            close(gptp_phc_fd);
+            return;
+        }
+
+        if (ts.tv_sec == 0 && ts.tv_nsec == 0) {
+            GPTP_LOG_WARNING("TSC time read taking longer time\n");
+            close(gptp_phc_fd);
+            return;
+        }
+
+        curr_gptp_time = (ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+        //GPTP_LOG_INFO("current TSC time = %" PRIu64 "\n", curr_gptp_time);
+        GPTP_LOG_INFO("current TSC time = %ld.%ld\n", ts.tv_sec, ts.tv_nsec);
+    }
+    close(gptp_phc_fd);
+    return;
+}
+
 void do_some_tests_gptp_boot(int p_loop_cnt)
 {
     int i = 0;
@@ -642,7 +889,12 @@ int main(int argc, char *argv[])
     uint64_t test_gptp_time = 0;
     gptpTimeInfo_t ptp_data;
     int retry = 0;
-    RsyncStatus_t Rsync;
+    RsyncStatus_t Rsync = {0};
+
+#if defined(USE_DLT) || defined(USE_CLOG)
+    libgptplogRegister();
+#endif
+
     gptp_scaling_available = gptpInit();
 
     signal(SIGINT, signal_handler);
@@ -753,8 +1005,11 @@ int main(int argc, char *argv[])
             GPTP_LOG_INFO("======================gPTP loop test=====================\n");
             loop_test(l_cnt);
         } else if (argv[1][0] == 'g') {
-            GPTP_LOG_INFO("=================clock_gettime based test================\n");
+            GPTP_LOG_INFO("\n\n=======================clock_gettime based test=========================\n\n");
             get_gptp_time(l_cnt);
+        } else if (argv[1][0] == 't') {
+            GPTP_LOG_INFO("\n\n=======================clock_gettime TSC based test=========================\n\n");
+            get_gptp_tsc_time(l_cnt);
         } else if (argv[1][0] == 'b') {
             GPTP_LOG_INFO("\n\n\n====================gPTP time boot time test=====================\n\n\n");
             do_some_tests_gptp_boot(l_cnt);
@@ -823,5 +1078,8 @@ int main(int argc, char *argv[])
         GPTP_LOG_ERROR("GPTP deinit failed\n");
     }
 
+#if defined(USE_DLT) || defined(USE_CLOG)
+    libgptplogUnregister();
+#endif
     return 0;
 }
